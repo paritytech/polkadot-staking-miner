@@ -41,6 +41,17 @@ impl fmt::Display for Chain {
 	}
 }
 
+impl Chain {
+	/// Default of `--search-stop-blocks`. About twice the finality lag plus a few blocks, see
+	/// the README. Kusama Asset Hub needs the most time for its search in a short signed phase.
+	pub fn default_search_stop_blocks(self) -> u32 {
+		match self {
+			Self::Kusama => 50,
+			_ => crate::commands::types::DEFAULT_SEARCH_STOP_BLOCKS,
+		}
+	}
+}
+
 impl std::str::FromStr for Chain {
 	type Err = Error;
 
@@ -73,5 +84,24 @@ impl TryFrom<&polkadot_sdk::sp_version::RuntimeVersion> for Chain {
 		let mut chain = rv.spec_name.to_string();
 		chain.make_ascii_lowercase();
 		Chain::from_str(&chain)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn search_stops_later_only_on_kusama_asset_hub() {
+		// GIVEN the Asset Hub spec names
+		let chain = |name: &str| Chain::from_str(name).unwrap();
+
+		// WHEN taking their default `--search-stop-blocks`
+		// THEN Kusama Asset Hub gets 50, its signed phase of 100 blocks leaves little time to
+		// search. Every other chain gets the safe 64, enough for a finality lag of about 29 blocks
+		assert_eq!(chain("statemine").default_search_stop_blocks(), 50);
+		assert_eq!(chain("statemint").default_search_stop_blocks(), 64);
+		assert_eq!(chain("westmint").default_search_stop_blocks(), 64);
+		assert_eq!(chain("asset-hub-paseo").default_search_stop_blocks(), 64);
 	}
 }

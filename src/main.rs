@@ -38,6 +38,8 @@ mod prelude;
 mod prometheus;
 mod runtime;
 mod signer;
+mod solver;
+mod start_set;
 mod static_types;
 mod utils;
 
@@ -154,7 +156,8 @@ async fn main() -> Result<(), Error> {
 			Ok(())
 		}
 		.boxed(),
-		Command::Monitor(cfg) => {
+		Command::Monitor(mut cfg) => {
+			cfg.search_stop_blocks.get_or_insert(chain.default_search_stop_blocks());
 			macros::for_multi_block_runtime!(chain, {
 				commands::multi_block::monitor_cmd::<MinerConfig>(client, cfg).boxed()
 			})
@@ -267,7 +270,9 @@ async fn runtime_upgrade_task(client: Client, tx: oneshot::Sender<Error>) {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::commands::types::{ElectionAlgorithm, MultiBlockMonitorConfig, SubmissionStrategy};
+	use crate::commands::types::{
+		DEFAULT_SOLVER_WORK_BUDGET, ElectionAlgorithm, MultiBlockMonitorConfig, SubmissionStrategy,
+	};
 
 	#[test]
 	fn cli_monitor_works() {
@@ -299,6 +304,10 @@ mod tests {
 					shady: false,                // Default
 					balancing_iterations: 10,    // Default
 					algorithm: ElectionAlgorithm::SeqPhragmen,
+					solver_work_budget: DEFAULT_SOLVER_WORK_BUDGET, // Default
+					solver_threads: 0,                              // Default
+					start_set: None,
+					search_stop_blocks: None,
 				}),
 			}
 		);
@@ -328,6 +337,10 @@ mod tests {
 				shady: false,                // Default
 				balancing_iterations: 10,    // Default
 				algorithm: ElectionAlgorithm::SeqPhragmen,
+				solver_work_budget: DEFAULT_SOLVER_WORK_BUDGET, // Default
+				solver_threads: 0,                              // Default
+				start_set: None,
+				search_stop_blocks: None,
 			})
 		);
 	}
@@ -357,6 +370,10 @@ mod tests {
 				shady: false,                // Default
 				balancing_iterations: 10,    // Default
 				algorithm: ElectionAlgorithm::SeqPhragmen,
+				solver_work_budget: DEFAULT_SOLVER_WORK_BUDGET, // Default
+				solver_threads: 0,                              // Default
+				start_set: None,
+				search_stop_blocks: None,
 			})
 		);
 	}
@@ -386,6 +403,10 @@ mod tests {
 				shady: false,               // Default
 				balancing_iterations: 10,   // Default
 				algorithm: ElectionAlgorithm::SeqPhragmen,
+				solver_work_budget: DEFAULT_SOLVER_WORK_BUDGET, // Default
+				solver_threads: 0,                              // Default
+				start_set: None,
+				search_stop_blocks: None,
 			})
 		);
 	}
@@ -414,7 +435,41 @@ mod tests {
 				shady: true,                 // Explicitly set
 				balancing_iterations: 10,    // Default
 				algorithm: ElectionAlgorithm::SeqPhragmen,
+				solver_work_budget: DEFAULT_SOLVER_WORK_BUDGET, // Default
+				solver_threads: 0,                              // Default
+				start_set: None,
+				search_stop_blocks: None,
 			})
 		);
+	}
+
+	#[test]
+	fn cli_monitor_max_flow_swap_works() {
+		// GIVEN the max-flow-swap flags
+		let opt = Opt::try_parse_from([
+			env!("CARGO_PKG_NAME"),
+			"--uri",
+			"hi",
+			"monitor",
+			"--seed-or-path",
+			"//Alice",
+			"--algorithm",
+			"max-flow-swap",
+			"--solver-work-budget",
+			"30",
+			"--solver-threads",
+			"4",
+			"--search-stop-blocks",
+			"70",
+		])
+		.unwrap();
+
+		// WHEN parsing THEN the config holds them, so the search runs with the operator's budget
+		// and the operator's stop overrides the chain default
+		let Command::Monitor(config) = opt.command else { panic!("not a monitor command") };
+		assert_eq!(config.algorithm, ElectionAlgorithm::MaxFlowSwap);
+		assert_eq!(config.solver_work_budget, 30);
+		assert_eq!(config.solver_threads, 4);
+		assert_eq!(config.search_stop_blocks, Some(70));
 	}
 }

@@ -17,7 +17,7 @@ pub mod utils;
 
 use static_types::multi_block::{
 	Algorithm, BalancingIterations, MaxBackersPerWinner, MaxLength, MaxWinnersPerPage, Pages,
-	TargetSnapshotPerBlock, VoterSnapshotPerBlock,
+	SolverThreads, SolverWorkBudget, TargetSnapshotPerBlock, VoterSnapshotPerBlock,
 };
 
 /// Read the constants from the metadata and updates the static types.
@@ -55,4 +55,10 @@ pub fn set_balancing_iterations(iterations: usize) {
 /// Set the election algorithm from CLI config.
 pub fn set_algorithm(algo: crate::commands::types::ElectionAlgorithm) {
 	Algorithm::set(algo);
+}
+
+/// Set the `max-flow-swap` work budget and thread count from CLI config.
+pub fn set_solver_params(work_budget: u32, threads: u32) {
+	SolverWorkBudget::set(work_budget);
+	SolverThreads::set(threads);
 }

@@ -69,6 +69,11 @@ impl<T: MinerConfig> Snapshot<T> {
 		self.voter.clear();
 	}
 
+	/// The target snapshot, if fetched.
+	pub fn targets(&self) -> Option<&TargetSnapshotPage<T>> {
+		self.target.as_ref().map(|(target, _)| target)
+	}
+
 	/// Get the target snapshot and voter snapshots.
 	///
 	/// # Panics

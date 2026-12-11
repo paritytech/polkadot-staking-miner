@@ -185,7 +185,60 @@ Here are some notable options you can use with the command:
 | `--min-signed-phase-blocks <number>` | Minimum number of blocks required in the signed phase before submitting a solution.                                              | 10              |
 | `--balancing-iterations <number>`    | Number of balancing iterations for the sequential phragmen algorithm. Higher values may produce better balanced solutions at the | 10              |
 |                                      | cost of more computation time.                                                                                                   |                 |
-| `--algorithm <algorithm>`            | Election algorithm to use for mining solutions. Supported: `seq-phragmen`, `phragmms`.                                           | `seq-phragmen`  |
+| `--algorithm <algorithm>`            | Election algorithm to use for mining solutions. Supported: `seq-phragmen`, `phragmms`, `max-flow-swap`.                          | `seq-phragmen`  |
+| `--solver-work-budget <number>`      | Most evaluations of `max-flow-swap` from a start set. The search ends earlier once a pass improves nothing.                     | 20000           |
+| `--solver-threads <number>`          | Threads for `max-flow-swap`, 0 = all cores. Changes the speed only.                                                              | 0               |
+| `--start-set <path>`                 | Start set file of `max-flow-swap`, our winners of an earlier round. Read at start, written after each round mined.              | None            |
+| `--search-stop-blocks <number>`      | Signed blocks left at which the `max-flow-swap` search stops and keeps its best set. More than `--min-signed-phase-blocks`.      | 50 on Kusama AH, 64 elsewhere |
+
+`max-flow-swap` searches for the winner set with the highest `minimal_stake`. A max flow tells
+whether every winner can reach a target backing, and winners are swapped until they can. The miner
+has no fallback with it. If the search ends with `--min-signed-phase-blocks` or fewer signed blocks
+left, the round gets no submission from it. It logs a warning and increments
+`staking_miner_submissions_skipped_mining_too_late_total`.
+
+With `--start-set <path>`, each round's search starts from our winners of the round before instead
+of from scratch. Once a round is over, its winners are written to that file, so a restarted miner
+keeps going from them. The file never changes during a round, so a restart in the middle of a round
+mines the same solution. The winners of a search that ended too late to submit are kept too, so a
+miner too slow to win from scratch still gets a set for the next round. The file also holds the
+`minimal_stake` our solution claimed. A winner whose voters now have less stake than that in total
+is dropped from the set, and the free seats go to the candidates with the most approval stake.
+Without a usable set (first round, file lost, set from another chain, every winner dropped) the
+search starts from scratch with 50000 evaluations. A first set can be made with
+`predict --save-start-set <path>`. Made before the snapshot of a round exists, the set is usable in
+that round.
+
+`--solver-work-budget` is the most evaluations a search from a start set may use. The search ends
+earlier once a pass improves nothing. Up to that point the result depends only on the snapshot,
+the start set and the budget, not on threads or time.
+
+The search also has a deadline. When the last finalized block has `--search-stop-blocks` or fewer
+signed blocks left, the search stops and the miner submits the best set reached so far. Such a
+result depends on time, so a restart in that round mines a different solution and bails the
+incomplete registration of the first. The log says when the deadline cut a search and
+`staking_miner_searches_cut_by_deadline_total` counts it. A timeout or a shutdown still throws the
+search away. If the result does not beat the best score already registered, the miner does not
+submit it, as for any other solution.
+
+The default of `--search-stop-blocks` is 50 on Kusama Asset Hub and 64 on every other chain. It
+assumes the Asset Hub block time and finality seen in December 2026: about 2.1 s blocks, finalized
+blocks 13 to 22 behind the best block on Kusama and 13 to 29 on Polkadot. After the stop the miner
+needs well under a second to finish the solution, about one finality lag to register the score, and
+one more before the pages reach a block, which must happen inside the signed phase. That is twice
+the lag plus a few blocks. Polkadot's signed phase has 300 blocks, so the larger value costs its
+search nothing. On a chain whose signed phase has no more blocks than this, every search stops at
+once. Check these numbers on a testnet before relying on them.
+
+Mining times with the default budget from a start set, 1 thread, on a Ryzen test machine: 70 to
+155 s on Kusama, 109 s on Polkadot. From scratch (50000 evaluations) 134 s on Kusama and 186 s on
+Polkadot with 2 threads. A Scaleway POP2-HM-2C-16G (AMD EPYC 7543) is about 1.5 to 2 times slower
+per thread, and its 2 vCPU give about 1.3 times one thread. Kusama's signed phase is 100 blocks,
+about 3.5 minutes, and the search stops about 1.7 minutes into it. On such a machine the slowest
+Kusama rounds are cut, and a search from scratch does not finish on Kusama. In the back-test the
+rounds cut at 60 s on 1 thread kept the same score, the time after that went to a repair that
+failed. A search from scratch cut at 90 s still won its round and gave a start set that won the
+next one.
 
 Refer to `--help` for the full list of options.
 
@@ -261,7 +314,12 @@ cargo run -- --uri wss://westend-asset-hub-rpc.polkadot.io predict --do-reduce
 | `--output-dir <path>`           | Output directory for prediction results                                                                                       | `results`          |
 | `--balancing-iterations <number>`| Number of balancing iterations for the sequential phragmen algorithm. Higher values may produce better balanced solutions at the cost of more computation time. | 10                 |
 | `--do-reduce`            | Reduce the solution to prevent further trimming.                                                                              | `false`             |
-| `--algorithm <algorithm>`       | Election algorithm to use. Supported: `seq-phragmen`, `phragmms`.                                                            | `seq-phragmen`     |
+| `--algorithm <algorithm>`       | Election algorithm to use. Supported: `seq-phragmen`, `phragmms`, `max-flow-swap`.                                           | `seq-phragmen`     |
+| `--solver-work-budget <number>` | Most evaluations of `max-flow-swap` from a start set. The search ends earlier once a pass improves nothing.                 | 20000              |
+| `--solver-threads <number>`     | Threads for `max-flow-swap`, 0 = all cores. Changes the speed only.                                                          | 0                  |
+| `--start-set <path>`            | Start `max-flow-swap` from the winners in this file, if it is from this chain and an earlier round.                           | None               |
+| `--save-start-set <path>`       | Save the winners as a start set for `--start-set`.                                                                            | None               |
+| `--search-deadline-secs <number>` | Stop the `max-flow-swap` search after this many seconds and keep its best set, like the monitor's deadline. For testing.    | None               |
 | `--block-number <number>`       | Block number at which to run the prediction. If not specified, uses the latest block.                                         | Latest block       |
 
 ### Examples
@@ -482,7 +540,9 @@ Runs a full election simulation and returns the predicted validator set and nomi
 | `desired_validators` | `number` | Number of validators for the prediction | Fetched from chain |
 | `balancing_iterations` | `number` | Number of balancing iterations | `10` |
 | `do_reduce` | `boolean` | Reduce the solution to prevent further trimming | `false` |
-| `algorithm` | `string` | Election algorithm: `SeqPhragmen` or `Phragmms` | `SeqPhragmen` |
+| `algorithm` | `string` | Election algorithm: `SeqPhragmen`, `Phragmms` or `MaxFlowSwap` | `SeqPhragmen` |
+| `solver_work_budget` | `number` | Most evaluations of `MaxFlowSwap` from a start set | `20000` |
+| `solver_threads` | `number` | Threads for `MaxFlowSwap`, 0 = all cores | `0` |
 | `overrides` | `object` | Overrides object | `null` |
 | `block_number` | `number` | Block number at which to run the prediction | Latest block |
 
@@ -630,6 +690,12 @@ staking_miner_submissions_success 10
 # HELP staking_miner_submissions_skipped_not_competitive_total Number of rounds where no submission was made because another miner had already registered a better score
 # TYPE staking_miner_submissions_skipped_not_competitive_total counter
 staking_miner_submissions_skipped_not_competitive_total 3
+# HELP staking_miner_submissions_skipped_mining_too_late_total Number of rounds where no submission was made because mining ended with too few signed phase blocks left
+# TYPE staking_miner_submissions_skipped_mining_too_late_total counter
+staking_miner_submissions_skipped_mining_too_late_total 0
+# HELP staking_miner_searches_cut_by_deadline_total Number of max-flow-swap searches stopped by the signed phase deadline, with the best set reached so far
+# TYPE staking_miner_searches_cut_by_deadline_total counter
+staking_miner_searches_cut_by_deadline_total 0
 
 # Solution Quality Metrics
 # HELP staking_miner_score_minimal_stake The minimal winner, in terms of total backing stake

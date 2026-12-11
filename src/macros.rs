@@ -110,7 +110,7 @@ macro_rules! impl_algorithm_parameter_type {
 		mod $mod {
 			use crate::commands::types::ElectionAlgorithm;
 			use std::sync::atomic::{AtomicU8, Ordering};
-			static VAL: AtomicU8 = AtomicU8::new(0); // 0 = SeqPhragmen, 1 = Phragmms
+			static VAL: AtomicU8 = AtomicU8::new(0); // 0 = SeqPhragmen, 1 = Phragmms, 2 = MaxFlowSwap
 			pub struct $name;
 
 			impl $name {
@@ -118,6 +118,7 @@ macro_rules! impl_algorithm_parameter_type {
 					match VAL.load(Ordering::SeqCst) {
 						0 => ElectionAlgorithm::SeqPhragmen,
 						1 => ElectionAlgorithm::Phragmms,
+						2 => ElectionAlgorithm::MaxFlowSwap,
 						_ => unreachable!(),
 					}
 				}
@@ -125,6 +126,7 @@ macro_rules! impl_algorithm_parameter_type {
 					let v = match val {
 						ElectionAlgorithm::SeqPhragmen => 0,
 						ElectionAlgorithm::Phragmms => 1,
+						ElectionAlgorithm::MaxFlowSwap => 2,
 					};
 					VAL.store(v, Ordering::SeqCst);
 				}

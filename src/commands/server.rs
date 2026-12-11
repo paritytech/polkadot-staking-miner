@@ -205,6 +205,8 @@ async fn handle_request<H: ServerHandler>(
 						balancing_iterations: predict_config.balancing_iterations,
 						do_reduce: predict_config.do_reduce,
 						algorithm: predict_config.algorithm,
+						solver_work_budget: predict_config.solver_work_budget,
+						solver_threads: predict_config.solver_threads,
 						overrides: predict_config.overrides,
 					};
 

@@ -63,6 +63,7 @@ url = "2.5.8"
 [dev-dependencies]
 anyhow = "1"
 assert_cmd = "2.2"
+petgraph = "0.8"
 regex = "1"
 tempfile = "3.27"
 

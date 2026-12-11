@@ -2,7 +2,7 @@ use crate::{
 	client::Client,
 	commands::{
 		multi_block::types::{BlockDetails, CurrentSubmission, IncompleteSubmission, Snapshot},
-		types::{MultiBlockMonitorConfig, SubmissionStrategy},
+		types::{ElectionAlgorithm, MultiBlockMonitorConfig, SubmissionStrategy},
 	},
 	dynamic::{multi_block as dynamic, utils::with_restrict_origins},
 	error::{ChannelFailureError, Error, TaskFailureError, TimeoutError::*},
@@ -12,6 +12,7 @@ use crate::{
 		self as runtime, runtime_types::pallet_election_provider_multi_block::types::Phase,
 	},
 	signer::Signer,
+	start_set::{StartSet, StartSets},
 	static_types::multi_block as static_types,
 	utils::{self, TimedFuture, meets_minimum_score, score_passes_strategy},
 };
@@ -21,7 +22,13 @@ use polkadot_sdk::{
 	pallet_election_provider_multi_block::{types::PagedRawSolution, unsigned::miner::MinerConfig},
 	sp_npos_elections::ElectionScore,
 };
-use std::collections::HashSet;
+use std::{
+	collections::HashSet,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+};
 
 use tokio::sync::mpsc;
 
@@ -35,6 +42,9 @@ struct TaskChannels {
 	miner_tx: mpsc::Sender<MinerMessage>,
 	clear_old_rounds_tx: mpsc::Sender<ClearOldRoundsMessage>,
 	era_pruning_tx: mpsc::Sender<EraPruningMessage>,
+	/// Set while the last finalized block leaves too few signed blocks to keep searching.
+	search_deadline: Arc<AtomicBool>,
+	search_stop_blocks: u32,
 }
 
 /// Groups the mutable state tracked by the listener task
@@ -60,14 +70,17 @@ const MAX_SUBSCRIPTION_RECREATION_ATTEMPTS: u32 = 3;
 const ERA_PRUNING_TIMEOUT_SECS: u64 = 30;
 
 async fn signed_phase(client: &Client) -> Result<bool, Error> {
+	Ok(matches!(current_phase(client).await?, Phase::Signed(_)))
+}
+
+/// The election phase at the latest finalized block.
+async fn current_phase(client: &Client) -> Result<Phase, Error> {
 	let at_block = utils::storage_at_head(client).await?;
-	let current_phase = at_block
+	Ok(at_block
 		.storage()
 		.fetch(runtime::storage().multi_block_election().current_phase(), ())
 		.await?
-		.decode()?;
-
-	Ok(matches!(current_phase, Phase::Signed(_)))
+		.decode()?)
 }
 
 /// Action to take after processing a listener iteration
@@ -136,6 +149,9 @@ where
 	let block_state_start = std::time::Instant::now();
 	let (_storage, phase, current_round) = get_block_state(client, block_hash).await?;
 	let block_state_duration = block_state_start.elapsed();
+	channels
+		.search_deadline
+		.store(search_deadline_reached(&phase, channels.search_stop_blocks), Ordering::Relaxed);
 	prometheus::observe_block_state_duration(block_state_duration.as_millis() as f64);
 
 	// Update prev_round before processing round increment to avoid stale round detection in case of
@@ -369,6 +385,12 @@ where
 	}
 }
 
+/// Whether a running search must stop now and keep the best set reached. The signed blocks left
+/// after the stop are needed to register the score and send the pages.
+fn search_deadline_reached(phase: &Phase, search_stop_blocks: u32) -> bool {
+	!matches!(phase, Phase::Signed(left) if *left > search_stop_blocks)
+}
+
 /// Determine if a listener error is critical and should cause the process to exit
 fn is_critical_listener_error(error: &Error) -> bool {
 	match error {
@@ -583,6 +605,19 @@ where
 {
 	crate::dynamic::set_balancing_iterations(config.balancing_iterations);
 	crate::dynamic::set_algorithm(config.algorithm);
+	crate::dynamic::set_solver_params(config.solver_work_budget, config.solver_threads);
+
+	let search_stop_blocks = config
+		.search_stop_blocks
+		.unwrap_or(crate::commands::types::DEFAULT_SEARCH_STOP_BLOCKS);
+	if config.algorithm == ElectionAlgorithm::MaxFlowSwap &&
+		search_stop_blocks <= config.min_signed_phase_blocks
+	{
+		return Err(Error::Other(format!(
+			"--search-stop-blocks ({search_stop_blocks}) must be more than --min-signed-phase-blocks ({})",
+			config.min_signed_phase_blocks
+		)));
+	}
 
 	let signer = Signer::new(&config.seed_or_path)?;
 
@@ -630,12 +665,18 @@ where
 	// Buffer size of 1 is sufficient - era pruning is non-critical cleanup, skipping blocks is fine
 	let (era_pruning_tx, era_pruning_rx) = mpsc::channel::<EraPruningMessage>(1);
 
+	// Set by the listener, read by the search in the miner task.
+	let search_deadline = Arc::new(AtomicBool::new(false));
+
 	// Spawn the miner task
 	let miner_handle = {
 		let client = client.clone();
 		let signer = signer.clone();
 		let config = config.clone();
-		tokio::spawn(async move { miner_task::<T>(client, signer, config, miner_rx).await })
+		let search_deadline = search_deadline.clone();
+		tokio::spawn(async move {
+			miner_task::<T>(client, signer, config, miner_rx, search_deadline).await
+		})
 	};
 
 	// Spawn the clear old rounds task
@@ -659,9 +700,14 @@ where
 	// Spawn the listener task
 	let listener_handle = {
 		let client = client.clone();
-		tokio::spawn(async move {
-			listener_task::<T>(client, miner_tx, clear_old_rounds_tx, era_pruning_tx).await
-		})
+		let channels = TaskChannels {
+			miner_tx,
+			clear_old_rounds_tx,
+			era_pruning_tx,
+			search_deadline,
+			search_stop_blocks,
+		};
+		tokio::spawn(async move { listener_task::<T>(client, channels).await })
 	};
 
 	// Wait for any task to complete (which should never happen in normal operation)
@@ -745,12 +791,7 @@ where
 /// - Managing phase transitions and snapshot cleanup
 /// - Never blocking on slow operations to avoid subscription buffering
 /// - Any error causes the entire process to exit
-async fn listener_task<T>(
-	client: Client,
-	miner_tx: mpsc::Sender<MinerMessage>,
-	clear_old_rounds_tx: mpsc::Sender<ClearOldRoundsMessage>,
-	era_pruning_tx: mpsc::Sender<EraPruningMessage>,
-) -> Result<(), Error>
+async fn listener_task<T>(client: Client, channels: TaskChannels) -> Result<(), Error>
 where
 	T: MinerConfig<AccountId = AccountId> + Send + Sync + 'static,
 	T::Solution: Send + Sync + 'static,
@@ -766,8 +807,6 @@ where
 		last_block_time: std::time::Instant::now(),
 		subscription_recreation_attempts: 0,
 	};
-
-	let channels = TaskChannels { miner_tx, clear_old_rounds_tx, era_pruning_tx };
 
 	log::trace!(target: LOG_TARGET, "Listener task started, watching for finalized blocks");
 
@@ -816,6 +855,7 @@ async fn miner_task<T>(
 	signer: Signer,
 	config: MultiBlockMonitorConfig,
 	mut miner_rx: mpsc::Receiver<MinerMessage>,
+	search_deadline: Arc<AtomicBool>,
 ) -> Result<(), Error>
 where
 	T: MinerConfig<AccountId = AccountId> + Send + Sync + 'static,
@@ -840,6 +880,14 @@ where
 	// rather than checks.
 	let mut last_outcompeted_round: Option<u32> = None;
 
+	// Only `max-flow-swap` starts from a set.
+	let mut start_sets = StartSets::new(
+		config
+			.start_set
+			.clone()
+			.filter(|_| config.algorithm == ElectionAlgorithm::MaxFlowSwap),
+	);
+
 	// Derived once from the immutable monitor config; `ProcessConfig` is `Copy`, so each block is
 	// handed its own copy without rebuilding it every iteration.
 	let process_config = ProcessConfig {
@@ -859,6 +907,8 @@ where
 					&mut snapshot,
 					&mut cached_solution,
 					&mut last_outcompeted_round,
+					&mut start_sets,
+					&search_deadline,
 					signer.clone(),
 					process_config,
 				)
@@ -878,6 +928,7 @@ where
 				log::trace!(target: LOG_TARGET, "Clearing snapshots");
 				snapshot.clear();
 				cached_solution = None;
+				start_sets.round_over();
 			},
 		}
 	}
@@ -1130,12 +1181,15 @@ struct ProcessConfig {
 	shady: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_block<T>(
 	client: Client,
 	state: BlockDetails,
 	snapshot: &mut Snapshot<T>,
 	cached_solution: &mut Option<PagedRawSolution<T>>,
 	last_outcompeted_round: &mut Option<u32>,
+	start_sets: &mut StartSets,
+	search_deadline: &Arc<AtomicBool>,
 	signer: Signer,
 	config: ProcessConfig,
 ) -> Result<(), Error>
@@ -1234,6 +1288,10 @@ where
 	// and let only the cheap on-chain checks below run per block. The cache is cleared on round
 	// increment together with the snapshot.
 	if cached_solution.as_ref().map(|s| s.round) != Some(round) {
+		let genesis_hash = format!("{:?}", client.chain_api().await.genesis_hash());
+		let start = start_sets.for_round(&genesis_hash, round);
+		let deadline =
+			crate::solver::Deadline { reached: search_deadline.clone(), ..Default::default() };
 		let solution = mine_and_validate::<T>(
 			snapshot,
 			&at_block,
@@ -1242,8 +1300,38 @@ where
 			desired_targets,
 			block_number,
 			config.do_reduce,
+			crate::solver::Context { cancel: None, start, deadline: Some(deadline.clone()) },
 		)
 		.await?;
+		if deadline.cut() {
+			log::info!(
+				target: LOG_TARGET,
+				"Search for round {round} cut by the deadline, using the best set reached"
+			);
+			prometheus::on_search_cut_by_deadline();
+		}
+
+		// Kept even if too late to submit: a miner too slow to win from scratch gets its first
+		// start set this way.
+		if let Some(targets) = snapshot.targets() {
+			start_sets.mined(StartSet {
+				genesis_hash,
+				round,
+				minimal_stake: solution.score.minimal_stake,
+				winners: dynamic::solution_winners::<T>(&solution, targets),
+			});
+		}
+
+		// A slow search (`max-flow-swap` takes minutes) can end too late to submit. The submission
+		// below then refuses to start, and bails an incomplete registration of ours.
+		let phase_at_head = current_phase(&client).await?;
+		if !matches!(phase_at_head, Phase::Signed(left) if left > config.min_signed_phase_blocks) {
+			log::warn!(
+				target: LOG_TARGET,
+				"Mining for round {round} ended at phase {phase_at_head:?}, too late to submit"
+			);
+			prometheus::on_submission_skipped_mining_too_late();
+		}
 		*cached_solution = Some(solution);
 	} else {
 		log::trace!(target: LOG_TARGET, "Reusing cached solution for round {round}");
@@ -1564,6 +1652,7 @@ where
 /// Mirrors `OffchainWorkerMiner::check_solution` (round, page count and winner count) so a
 /// structurally invalid solution is never submitted. Mining is deterministic for a given snapshot,
 /// so callers cache the result and reuse it across the round instead of re-mining every block.
+#[allow(clippy::too_many_arguments)]
 async fn mine_and_validate<T>(
 	snapshot: &mut Snapshot<T>,
 	at_block: &AtBlock,
@@ -1572,6 +1661,7 @@ async fn mine_and_validate<T>(
 	desired_targets: u32,
 	block_number: u32,
 	do_reduce: bool,
+	context: crate::solver::Context,
 ) -> Result<PagedRawSolution<T>, Error>
 where
 	T: MinerConfig<AccountId = AccountId> + Send + Sync + 'static,
@@ -1599,6 +1689,7 @@ where
 			desired_targets,
 			block_number,
 			do_reduce,
+			context,
 		)
 		.timed(),
 	)
@@ -2048,5 +2139,24 @@ fn is_critical_miner_error(error: &Error) -> bool {
 		// - Error::Rpc(_) i.e. persistent RPC failures (after reconnecting client gave up)
 		// - Error::Subxt(_) i.e. any other subxt error
 		_ => true,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn search_stops_once_too_few_signed_blocks_are_left() {
+		// GIVEN a search that must stop with 30 signed blocks left
+		let stop = 30;
+
+		// WHEN checking the phase of the last finalized block
+		// THEN it runs on while more blocks are left, and stops at 30 or fewer and outside the
+		// signed phase. The blocks after the stop register the score and send the pages
+		assert!(!search_deadline_reached(&Phase::Signed(31), stop));
+		assert!(search_deadline_reached(&Phase::Signed(30), stop));
+		assert!(search_deadline_reached(&Phase::Signed(1), stop));
+		assert!(search_deadline_reached(&Phase::SignedValidation(100), stop));
 	}
 }

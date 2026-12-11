@@ -2,8 +2,12 @@
 
 use crate::{
 	client::Client,
-	commands::multi_block::types::{
-		Snapshot, TargetSnapshotPage, TargetSnapshotPageOf, VoterSnapshotPage, VoterSnapshotPageOf,
+	commands::{
+		multi_block::types::{
+			Snapshot, TargetSnapshotPage, TargetSnapshotPageOf, VoterSnapshotPage,
+			VoterSnapshotPageOf,
+		},
+		types::ElectionAlgorithm,
 	},
 	dynamic::{
 		pallet_api,
@@ -30,7 +34,13 @@ use polkadot_sdk::{
 	},
 	sp_npos_elections::ElectionScore,
 };
-use std::collections::HashSet;
+use std::{
+	collections::HashSet,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+};
 use subxt::{
 	config::substrate::AccountId32,
 	dynamic::Value,
@@ -209,6 +219,41 @@ pub(crate) async fn submit_inner(
 		.map_err(Into::into)
 }
 
+/// Winners of a mined solution.
+pub(crate) fn solution_winners<T>(
+	solution: &PagedRawSolution<T>,
+	target_snapshot: &TargetSnapshotPageOf<T>,
+) -> Vec<AccountId>
+where
+	T: MinerConfig<AccountId = AccountId>,
+{
+	use polkadot_sdk::frame_election_provider_support::NposSolution;
+	let indices: std::collections::BTreeSet<_> =
+		solution.solution_pages.iter().flat_map(|page| page.unique_targets()).collect();
+	indices
+		.into_iter()
+		.filter_map(|i| target_snapshot.get(i.try_into().ok()?).cloned())
+		.collect()
+}
+
+/// Sets the cancel flag when dropped while armed.
+struct CancelOnDrop(Option<Arc<AtomicBool>>);
+
+impl Drop for CancelOnDrop {
+	fn drop(&mut self) {
+		if let Some(cancel) = self.0.take() {
+			cancel.store(true, Ordering::Relaxed);
+		}
+	}
+}
+
+/// Mine a solution with the configured algorithm and check it.
+///
+/// `context` gives a `max-flow-swap` search its start set and deadline. Dropping the returned
+/// future before it completes, for example on a timeout or at shutdown, cancels the search at its
+/// next step, so it does not keep the cores busy after nobody waits for it. A cancelled search
+/// never returns a solution. Tests cancel it through `context.cancel`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn mine_solution<T>(
 	target_snapshot: TargetSnapshotPageOf<T>,
 	voter_snapshot_paged: Vec<VoterSnapshotPageOf<T>>,
@@ -217,6 +262,7 @@ pub(crate) async fn mine_solution<T>(
 	desired_targets: u32,
 	block_number: u32,
 	do_reduce: bool,
+	context: crate::solver::Context,
 ) -> Result<PagedRawSolution<T>, Error>
 where
 	T: MinerConfig<AccountId = AccountId> + Send + Sync + 'static,
@@ -251,10 +297,27 @@ where
 		round,
 	};
 
+	let algorithm = static_types::multi_block::Algorithm::get();
+	let cancel = context.cancel.unwrap_or_default();
+	let context = crate::solver::Context { cancel: Some(cancel.clone()), ..context };
+	let mut cancel_on_drop = CancelOnDrop(Some(cancel.clone()));
+
 	// Mine solution
-	tokio::task::spawn_blocking(move || {
-		let paged_raw_solution =
-			Miner::<T>::mine_solution(input).map_err(|e| Error::Other(format!("{e:?}")))?;
+	let mined = tokio::task::spawn_blocking(move || {
+		let mined = crate::solver::with_context(context, || Miner::<T>::mine_solution(input));
+		// A cancelled search stopped early, its solution is never used.
+		if cancel.load(Ordering::Relaxed) {
+			return Err(Error::Other(format!("{algorithm:?} search cancelled")));
+		}
+		let mut paged_raw_solution = mined.map_err(|e| Error::Other(format!("{e:?}")))?;
+		if algorithm == ElectionAlgorithm::MaxFlowSwap {
+			paged_raw_solution = crate::solver::rounding::fix_rounding::<T>(
+				paged_raw_solution,
+				&voter_pages,
+				&target_snapshot,
+				desired_targets,
+			)?;
+		}
 		Miner::<T>::check_feasibility(
 			&paged_raw_solution,
 			&voter_pages,
@@ -264,8 +327,9 @@ where
 		.map_err(|e| Error::Feasibility(format!("{e:?}")))?;
 		Ok(paged_raw_solution)
 	})
-	.await
-	.map_err(|e| Error::Other(format!("{e:?}")))?
+	.await;
+	cancel_on_drop.0 = None;
+	mined.map_err(|e| Error::Other(format!("{e:?}")))?
 }
 
 /// Try to fetch the election snapshot from chain storage.

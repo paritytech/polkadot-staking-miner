@@ -3,15 +3,18 @@ use polkadot_sdk::pallet_election_provider_multi_block::unsigned::miner::MinerCo
 
 use crate::{
 	client::Client,
-	commands::types::{NominatorsPrediction, PredictConfig, ValidatorsPrediction},
+	commands::types::{
+		ElectionDataSource, NominatorsPrediction, PredictConfig, ValidatorsPrediction,
+	},
 	dynamic::{
 		election_data::{PredictionContext, build_predictions_from_solution, fetch_snapshots},
-		multi_block::mine_solution,
+		multi_block::{mine_solution, solution_winners},
 		update_metadata_constants,
 	},
 	error::Error,
 	prelude::{AccountId, LOG_TARGET},
 	runtime::multi_block::{self as runtime},
+	start_set::StartSet,
 	static_types::multi_block::Pages,
 	utils::{TimedFuture, get_block_hash, get_chain_properties, write_data_to_json_file},
 };
@@ -79,6 +82,7 @@ where
 	)?;
 	crate::dynamic::set_balancing_iterations(config.balancing_iterations);
 	crate::dynamic::set_algorithm(config.algorithm);
+	crate::dynamic::set_solver_params(config.solver_work_budget, config.solver_threads);
 
 	let n_pages = Pages::get();
 
@@ -134,6 +138,13 @@ where
 		},
 	};
 
+	let genesis_hash = format!("{:?}", client.chain_api().await.genesis_hash());
+	let start = config
+		.start_set
+		.as_deref()
+		.and_then(StartSet::read)
+		.and_then(|set| set.for_round(&genesis_hash, current_round));
+
 	let (target_snapshot, voter_snapshot, data_source) =
 		fetch_snapshots::<T>(n_pages, current_round, &at_block, config.overrides).await?;
 
@@ -153,6 +164,16 @@ where
 	const MINING_TIMEOUT_SECS: u64 = 600; // 10 minutes
 	log::debug!(target: LOG_TARGET, "Mining solution for block #{block_number} round {current_round}");
 
+	let deadline = config.search_deadline_secs.map(|secs| {
+		let deadline = crate::solver::Deadline::default();
+		let reached = deadline.reached.clone();
+		tokio::spawn(async move {
+			tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+			reached.store(true, std::sync::atomic::Ordering::Relaxed);
+		});
+		deadline
+	});
+
 	let paged_raw_solution = match tokio::time::timeout(
 		std::time::Duration::from_secs(MINING_TIMEOUT_SECS),
 		mine_solution::<T>(
@@ -163,6 +184,7 @@ where
 			desired_targets,
 			block_number,
 			config.do_reduce,
+			crate::solver::Context { cancel: None, start, deadline },
 		)
 		.timed(),
 	)
@@ -183,6 +205,23 @@ where
 			}));
 		},
 	};
+
+	if let Some(path) = &config.save_start_set {
+		// Without the snapshot of this round, the set comes from staking state before the
+		// election. It is not a solution we mined for this round, so the monitor may use it now.
+		let round = match data_source {
+			ElectionDataSource::Snapshot => current_round,
+			ElectionDataSource::Staking => current_round.saturating_sub(1),
+		};
+		let set = StartSet {
+			genesis_hash,
+			round,
+			minimal_stake: paged_raw_solution.score.minimal_stake,
+			winners: solution_winners::<T>(&paged_raw_solution, &target_snapshot),
+		};
+		set.write(path)?;
+		log::info!(target: LOG_TARGET, "Start set saved to {}", path.display());
+	}
 
 	let (ss58_prefix, token_decimals, token_symbol) = get_chain_properties(client.clone()).await?;
 

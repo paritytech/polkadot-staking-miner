@@ -19,6 +19,8 @@ impl_u32_parameter_type!(max_backers_per_winner, MaxBackersPerWinner);
 impl_u32_parameter_type!(max_length, MaxLength);
 impl_balancing_config_parameter_type!(balancing, BalancingIterations);
 impl_algorithm_parameter_type!(algorithm, Algorithm);
+impl_u32_parameter_type!(solver_work_budget, SolverWorkBudget);
+impl_u32_parameter_type!(solver_threads, SolverThreads);
 
 pub struct DynamicSolver<AccountId, Accuracy, Balancing>(
 	std::marker::PhantomData<(AccountId, Accuracy, Balancing)>,
@@ -52,6 +54,18 @@ where
 				),
 			crate::commands::types::ElectionAlgorithm::Phragmms =>
 				PhragMMS::<AccountId, Accuracy, Balancing>::solve(winners, targets, voters),
+			crate::commands::types::ElectionAlgorithm::MaxFlowSwap =>
+				crate::solver::solve(winners, targets, voters, &{
+					let context = crate::solver::current_context();
+					crate::solver::Params {
+						work_budget: SolverWorkBudget::get().into(),
+						cold_work_budget: crate::solver::max_flow_swap::COLD_WORK_BUDGET,
+						threads: SolverThreads::get() as usize,
+						cancel: context.cancel,
+						start: context.start,
+						deadline: context.deadline,
+					}
+				}),
 		}
 	}
 
@@ -67,7 +81,8 @@ where
 					targets,
 					vote_degree,
 				),
-			crate::commands::types::ElectionAlgorithm::Phragmms =>
+			crate::commands::types::ElectionAlgorithm::Phragmms |
+			crate::commands::types::ElectionAlgorithm::MaxFlowSwap =>
 				PhragMMS::<AccountId, Accuracy, Balancing>::weight::<T>(
 					voters,
 					targets,

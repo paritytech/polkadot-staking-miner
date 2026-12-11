@@ -173,6 +173,22 @@ mod hidden {
 		.unwrap()
 	});
 
+	static SUBMISSIONS_SKIPPED_MINING_TOO_LATE: Lazy<Counter> = Lazy::new(|| {
+		register_counter!(opts!(
+			"staking_miner_submissions_skipped_mining_too_late_total",
+			"Number of rounds where no submission was made because mining ended with too few signed phase blocks left",
+		))
+		.unwrap()
+	});
+
+	static SEARCHES_CUT_BY_DEADLINE: Lazy<Counter> = Lazy::new(|| {
+		register_counter!(opts!(
+			"staking_miner_searches_cut_by_deadline_total",
+			"Number of max-flow-swap searches stopped by the signed phase deadline, with the best set reached so far",
+		))
+		.unwrap()
+	});
+
 	static CLEAR_OLD_ROUNDS_CLEANUP_SUCCESS: Lazy<Counter> = Lazy::new(|| {
 		register_counter!(opts!(
 			"staking_miner_clear_old_rounds_cleanup_success_total",
@@ -427,6 +443,8 @@ mod hidden {
 		Lazy::force(&SUBMISSIONS_STARTED);
 		Lazy::force(&SUBMISSIONS_SUCCESS);
 		Lazy::force(&SUBMISSIONS_SKIPPED_NOT_COMPETITIVE);
+		Lazy::force(&SUBMISSIONS_SKIPPED_MINING_TOO_LATE);
+		Lazy::force(&SEARCHES_CUT_BY_DEADLINE);
 		Lazy::force(&CLEAR_OLD_ROUNDS_CLEANUP_SUCCESS);
 		Lazy::force(&CLEAR_OLD_ROUNDS_CLEANUP_FAILURES);
 		Lazy::force(&CLEAR_OLD_ROUNDS_OLD_SUBMISSIONS_FOUND);
@@ -492,6 +510,14 @@ mod hidden {
 
 	pub fn on_submission_skipped_not_competitive() {
 		SUBMISSIONS_SKIPPED_NOT_COMPETITIVE.inc();
+	}
+
+	pub fn on_submission_skipped_mining_too_late() {
+		SUBMISSIONS_SKIPPED_MINING_TOO_LATE.inc();
+	}
+
+	pub fn on_search_cut_by_deadline() {
+		SEARCHES_CUT_BY_DEADLINE.inc();
 	}
 
 	pub fn on_clear_old_rounds_cleanup_success(cleared_count: u32) {

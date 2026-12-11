@@ -64,6 +64,23 @@ fn predict_config_parsing() {
 		config.algorithm,
 		polkadot_staking_miner::commands::types::ElectionAlgorithm::Phragmms
 	);
+	// GIVEN the max-flow-swap flags WHEN parsing THEN the config holds them
+	let config = PredictConfig::try_parse_from([
+		"predict",
+		"--algorithm",
+		"max-flow-swap",
+		"--solver-work-budget",
+		"30",
+		"--solver-threads",
+		"4",
+	])
+	.unwrap();
+	assert_eq!(
+		config.algorithm,
+		polkadot_staking_miner::commands::types::ElectionAlgorithm::MaxFlowSwap
+	);
+	assert_eq!(config.solver_work_budget, 30);
+	assert_eq!(config.solver_threads, 4);
 }
 
 /// Test output directory creation

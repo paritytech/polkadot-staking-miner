@@ -62,6 +62,9 @@ pub enum ElectionAlgorithm {
 	/// PhragMMS algorithm.
 	#[clap(name = "phragmms")]
 	Phragmms,
+	/// Max flow search with winner swaps, see `solver`.
+	#[clap(name = "max-flow-swap")]
+	MaxFlowSwap,
 }
 
 /// TODO: make `solver algorithm` configurable https://github.com/paritytech/polkadot-staking-miner/issues/989
@@ -104,7 +107,37 @@ pub struct MultiBlockMonitorConfig {
 	/// Election algorithm to use.
 	#[clap(long, value_enum, default_value_t = ElectionAlgorithm::SeqPhragmen)]
 	pub algorithm: ElectionAlgorithm,
+
+	/// Most evaluations of the `max-flow-swap` search from a start set. The search ends earlier
+	/// once a pass improves nothing. Without a start set it uses `COLD_WORK_BUDGET`. The result
+	/// depends on it, not on threads, unless a deadline cuts the search.
+	#[clap(long, default_value_t = DEFAULT_SOLVER_WORK_BUDGET)]
+	pub solver_work_budget: u32,
+
+	/// Threads for the `max-flow-swap` search, 0 = all cores. Changes the speed only.
+	#[clap(long, default_value_t = 0)]
+	pub solver_threads: u32,
+
+	/// Start set file of the `max-flow-swap` search. Read at start. Each round starts from the set
+	/// in it if it is from this chain and an earlier round, else from scratch with
+	/// `COLD_WORK_BUDGET`. Our winners of each round mined are written to it once the round is
+	/// over.
+	#[clap(long)]
+	pub start_set: Option<std::path::PathBuf>,
+
+	/// Blocks left in the signed phase, seen at the last finalized block, at which the
+	/// `max-flow-swap` search stops and keeps the best set reached so far. Must be more than
+	/// `--min-signed-phase-blocks`. The difference covers the finality lag, registering the score
+	/// and sending the pages. Defaults to 50 on Kusama Asset Hub and 64 elsewhere.
+	#[clap(long)]
+	pub search_stop_blocks: Option<u32>,
 }
+
+/// Default work budget of the `max-flow-swap` search, in evaluations.
+pub const DEFAULT_SOLVER_WORK_BUDGET: u32 = 20_000;
+
+/// Default of `--search-stop-blocks` where no chain default is set, the safe one.
+pub const DEFAULT_SEARCH_STOP_BLOCKS: u32 = 64;
 
 /// Path or raw data for election overrides
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -164,10 +197,44 @@ pub struct PredictConfig {
 	#[clap(long, value_enum, default_value_t = ElectionAlgorithm::SeqPhragmen)]
 	#[serde(default)]
 	pub algorithm: ElectionAlgorithm,
+
+	/// Most evaluations of the `max-flow-swap` search from a start set. The search ends earlier
+	/// once a pass improves nothing. Without a start set it uses `COLD_WORK_BUDGET`. The result
+	/// depends on it, not on threads, unless a deadline cuts the search.
+	#[clap(long, default_value_t = DEFAULT_SOLVER_WORK_BUDGET)]
+	#[serde(default = "default_solver_work_budget")]
+	pub solver_work_budget: u32,
+
+	/// Threads for the `max-flow-swap` search, 0 = all cores. Changes the speed only.
+	#[clap(long, default_value_t = 0)]
+	#[serde(default)]
+	pub solver_threads: u32,
+
+	/// Start the `max-flow-swap` search from the winners in this file, if it is from this chain
+	/// and an earlier round. Written by `--save-start-set` or by `monitor`.
+	#[clap(long)]
+	#[serde(skip)]
+	pub start_set: Option<std::path::PathBuf>,
+
+	/// Save the winners to this file as a start set for later rounds, for `--start-set`. Made
+	/// before the snapshot of a round exists, the set is usable in that round.
+	#[clap(long)]
+	#[serde(skip)]
+	pub save_start_set: Option<std::path::PathBuf>,
+
+	/// Stop the `max-flow-swap` search this many seconds after mining starts and keep the best
+	/// set reached, as the monitor's deadline does. For testing. The result then depends on time.
+	#[clap(long)]
+	#[serde(skip)]
+	pub search_deadline_secs: Option<u64>,
 }
 
 fn default_balancing_iterations() -> usize {
 	10
+}
+
+fn default_solver_work_budget() -> u32 {
+	DEFAULT_SOLVER_WORK_BUDGET
 }
 
 /// CLI configuration for the server command
@@ -302,6 +369,8 @@ pub struct SimulateRunParameters {
 	pub balancing_iterations: usize,
 	pub do_reduce: bool,
 	pub algorithm: ElectionAlgorithm,
+	pub solver_work_budget: u32,
+	pub solver_threads: u32,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub overrides: Option<OverridesConfig>,
 }

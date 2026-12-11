@@ -136,6 +136,8 @@ fn test_simulate_params_serialization() {
 		balancing_iterations: 10,
 		do_reduce: true,
 		algorithm: ElectionAlgorithm::SeqPhragmen,
+		solver_work_budget: 1000,
+		solver_threads: 4,
 		overrides: Some(OverridesConfig::Path("test.json".to_string())),
 	};
 
@@ -143,6 +145,7 @@ fn test_simulate_params_serialization() {
 	let deserialized: SimulateRunParameters = serde_json::from_str(&serialized).unwrap();
 
 	assert_eq!(deserialized.block_number, 100);
+	assert_eq!((deserialized.solver_work_budget, deserialized.solver_threads), (1000, 4));
 	assert_eq!(deserialized.overrides, Some(OverridesConfig::Path("test.json".to_string())));
 }
 
@@ -208,6 +211,31 @@ async fn test_simulate_returns_200_with_correct_json() {
 	assert_eq!(res.status, 200);
 	assert_eq!(res.body["result"]["run_parameters"]["desired_validators"], 5);
 	assert_eq!(res.body["result"]["run_parameters"]["block_number"], 42);
+}
+
+#[tokio::test]
+async fn test_simulate_echoes_the_solver_parameters() {
+	// GIVEN a server
+	let port = start_mock_server(MockHandler { slow_predict: None }).await;
+
+	// WHEN a max-flow-swap simulation sets the solver parameters
+	let res = post_json(
+		port,
+		"/simulate",
+		serde_json::json!({
+			"algorithm": "MaxFlowSwap",
+			"solver_work_budget": 1000,
+			"solver_threads": 4
+		}),
+	)
+	.await;
+
+	// THEN run_parameters reports them, so a result can be reproduced with the same budget. The
+	// budget decides the max-flow-swap result
+	assert_eq!(res.status, 200);
+	let run_parameters = &res.body["result"]["run_parameters"];
+	assert_eq!(run_parameters["solver_work_budget"], 1000);
+	assert_eq!(run_parameters["solver_threads"], 4);
 }
 
 #[tokio::test]

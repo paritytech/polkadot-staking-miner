@@ -26,5 +26,7 @@ pub mod prelude;
 pub mod prometheus;
 pub mod runtime;
 pub mod signer;
+pub mod solver;
+pub mod start_set;
 pub mod static_types;
 pub mod utils;

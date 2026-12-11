@@ -847,6 +847,84 @@ mod tests {
 		assert!(voters.contains(&weakest), "existing voter displaced by a weaker self-stake");
 	}
 
+	#[tokio::test]
+	async fn cancelled_mining_is_never_returned() {
+		// GIVEN a snapshot and a search that is already cancelled
+		let candidates: Vec<ValidatorData> =
+			(1..=4).map(|i| (account(i), u128::from(UNIT))).collect();
+		let voters: Vec<NominatorData> = (10..20)
+			.map(|i| (account(i), UNIT, vec![account(1 + i % 4), account(1 + (i + 1) % 4)]))
+			.collect();
+		let (target_snapshot, voter_snapshot) =
+			convert_election_data_to_snapshots::<TestMinerConfig>(
+				candidates,
+				voters,
+				ElectionDataSource::Staking,
+			)
+			.unwrap();
+		let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+		// WHEN mining
+		let result = mine_solution::<TestMinerConfig>(
+			target_snapshot,
+			voter_snapshot,
+			1,
+			0,
+			2,
+			0,
+			false,
+			crate::solver::Context { cancel: Some(cancel), ..Default::default() },
+		)
+		.await;
+
+		// THEN mining fails as cancelled. The search stopped early, its solution must never be
+		// submitted
+		assert!(matches!(result, Err(Error::Other(e)) if e.contains("cancelled")));
+	}
+
+	#[tokio::test]
+	async fn mining_cut_by_a_timeout_cancels_the_search() {
+		// GIVEN a snapshot and a caller's cancel flag
+		let candidates: Vec<ValidatorData> =
+			(1..=4).map(|i| (account(i), u128::from(UNIT))).collect();
+		let voters: Vec<NominatorData> = (10..20)
+			.map(|i| (account(i), UNIT, vec![account(1 + i % 4), account(1 + (i + 1) % 4)]))
+			.collect();
+		let (target_snapshot, voter_snapshot) =
+			convert_election_data_to_snapshots::<TestMinerConfig>(
+				candidates,
+				voters,
+				ElectionDataSource::Staking,
+			)
+			.unwrap();
+		let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+		// WHEN the caller's timeout fires while mining
+		let mining = mine_solution::<TestMinerConfig>(
+			target_snapshot,
+			voter_snapshot,
+			1,
+			0,
+			2,
+			0,
+			false,
+			crate::solver::Context { cancel: Some(cancel.clone()), ..Default::default() },
+		);
+		// (polled once, then dropped, as a timeout does)
+		let mut mining = Box::pin(mining);
+		let finished = tokio::select! {
+			biased;
+			_ = &mut mining => true,
+			_ = std::future::ready(()) => false,
+		};
+		drop(mining);
+
+		// THEN the search is cancelled. Otherwise it would keep the cores busy, and predict would
+		// not exit, until the search ends on its own
+		assert!(!finished);
+		assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+	}
+
 	/// Run the offline part of the predict pipeline: overrides -> snapshots -> mine -> prediction.
 	async fn predict(
 		candidates: Vec<ValidatorData>,
@@ -871,6 +949,7 @@ mod tests {
 			desired_targets,
 			0,
 			false,
+			Default::default(),
 		)
 		.await
 		.unwrap();
